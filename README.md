@@ -1,5 +1,5 @@
 #TrainServer
-TrainServeris a model train automation system for DC power layouts.
+TrainServer is a model train automation system for DC power layouts.
 It is all written in Python and runs on a Raspberry Pi.
 
 The system allows the train system to be controlled through a web interface.
