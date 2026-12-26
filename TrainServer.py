@@ -32,6 +32,7 @@ from threading import Thread
 import threading
 import subprocess
 import uuid
+import RPi.GPIO as GPIO
 
 from functools import lru_cache
 from pydantic import BaseModel, Field, Json
@@ -40,6 +41,13 @@ from typing import Any, AsyncGenerator
 
 from health_checks import check_rabbit_mq, check_motorcontroller,  check_relaycontroller, getCPUtemperature
 from utility_functions import cleanup, exit_gracefully, is_valid_json, returnRandom, join_all_threads
+from trainsite_database import TrainDatabaseClass
+
+from configparser import ConfigParser
+from wemo_functions import *
+
+
+CONFIG_FILE = '/home/mrrad/TrainServer/TrainServer.config'
 
 LOG_LEVEL = logging.DEBUG
 
@@ -505,8 +513,95 @@ def on_message(ch, method_frame, _header_frame, body):
         LOGGER.info('Skipping ack for delivery_tag=%s: connection closed',
                     method_frame.delivery_tag)
 '''
-      
-    
+
+def all_relays_off() -> bool:
+    ''' Turn off all relays. '''
+    response = relaycontroller_wrapper("all_relays_off")
+    LOGGER.debug(f"All relays off = {response}")
+    response_dict = json.loads(response)
+    if str(response_dict['value']) == "44": #this is good
+        return True
+    else:
+        return False
+	      
+
+#hall_sensor1 is at the start of the straight	
+#channel is the pin number
+def hall_sensor1_callback(channel) -> None:
+	#print("Hall_Sensor1!!!!!!", file=sys.stderr)
+	#LOGGER.info("Hall_Sensor1 !!!!!!")
+	
+
+	#reduce false positives.  there are many false positives.
+	# wait sleep time and then see if still high
+	
+	cur_value = GPIO.input(hall_sensor1)
+	#print("TYPE for cur_value: ", str(type(cur_value)))
+	#LOGGER.debug("Current value = %s" % str(cur_value))
+	
+	#time.sleep(0.05) #original time
+	#time.sleep(0.01) #new time
+	#time.sleep(0.08 / 1000) #time in milliseconds - orig
+	#time.sleep(0.20 / 1000) 
+	time.sleep(0.1) 
+	if GPIO.input(hall_sensor1) != GPIO.HIGH: #not still high after time
+		#print("False Positive on Hall_Sensor_1!", file=sys.stderr)
+		LOGGER.debug("False Positive on Hall_sensor1!")
+		return
+	
+	LOGGER.info("") #blank	
+	LOGGER.info("Good Hall_sensor1")
+	LOGGER.info("") #blank
+	
+	epoch_time = int(time.time())
+	result = TrainDatabase.update_record("mag_sensor5_ts", epoch_time)
+	
+	#add logic here to deal with extra "good" hits
+	time.sleep(1) #wait 1 second in between valid hits
+		
+	
+	
+	msg = "hall_sensor1 at " + str(epoch_time)
+	msg = "{'type': 'message', 'value': " + "\'" + msg + "\'" + "}"
+	outputFunction(str(msg))
+	
+	#loop_time = epoch_time - loop_time
+	#TrainData.loop_count += 1
+	result = TrainDatabase.update_record("loop_count", TrainDatabase.get_item("loop_count") + 1)
+	
+	#TrainData.total_loop_count += 1
+	result = TrainDatabase.update_record("total_loop_count", TrainDatabase.get_item("total_loop_count") + 1)
+	
+	#loops_left = max_loop_count - loop_count
+	#TrainData.loops_left = TrainData.loops_left - 1
+	loops_left = TrainDatabase.get_item("loops_left") #get current loops_left
+	loops_left -= 1  #decrement loops_left by 1
+	print(f"LOOPS LEFT: {loops_left}")
+	result = TrainDatabase.update_record("loops_left", loops_left) #update with new value
+	
+	result = TrainDatabase.update_record("loop_time", epoch_time - TrainDatabase.get_item("loop_time") )
+	
+
+    #update loop count
+	current_time = int(time.time())
+
+	msg = "\'%s\'" % (loops_left)
+	msg = "{'type': 'loops_left', 'value': " + msg + "}"
+	outputFunction(str(msg))
+
+	
+	#result = TrainDatabase.update_record("loops_left", loops_left) #should be 1 lower than before
+	result = TrainDatabase.update_record("last_location", 5)
+	
+	if (TrainDatabase.get_item("loops_left") <= 0):
+            #print("LOOP OVER...", file=sys.stderr)
+            LOGGER.info("LOOP OVER...")
+            end_loop()  #disabled for now, needs debugging!
+	
+	
+
+
+
 def main_loop() -> None:
     LOGGER.debug(f"In main loop.")
     
@@ -530,7 +625,33 @@ def main_loop() -> None:
 ##########################################################################################
 if __name__ == "__main__":
     ### Initialize ######
-    print(f"{STATUS_QUEUE} {type(STATUS_QUEUE)}")
+    #print(f"{STATUS_QUEUE} {type(STATUS_QUEUE)}")
+    
+    TrainDatabase = TrainDatabaseClass(False) #new database, suppress SQL echo
+    
+    #parse config file
+    parser = ConfigParser()
+    
+    try:
+        parser.read(CONFIG_FILE)
+        #parser.read(TrainDatabase.get_item("config_file"))
+    except:
+        print("Cannot open configuration file: (%s); exiting." % (TrainDatabase.get_item("config_file")), file=sys.stderr)
+        sys.exit()
+        
+    wemo_ip = parser.get('train_server', 'wemo_ip')
+    TrainDatabase.update_record("wemo_ip", wemo_ip)
+    wemo_mac = parser.get('train_server', 'wemo_mac')
+    TrainDatabase.update_record("wemo_mac", wemo_mac)
+    log_filename = parser.get('train_server', 'log_filename')
+    TrainDatabase.update_record("log_filename", log_filename)
+    state_filename = parser.get('train_server', 'state_filename')
+    TrainDatabase.update_record("state_filename", state_filename)
+    rabbitmq_pid_file = parser.get('train_server', 'rabbitmq_pid_file')
+    TrainDatabase.update_record("rabbitmq_pid_file", rabbitmq_pid_file)
+    log_level = parser.get('train_server', 'log_level')
+    TrainDatabase.update_record("log_level", log_level)
+    
     
     
     # enable logging
@@ -571,13 +692,29 @@ if __name__ == "__main__":
 
 
     # Make sure that RabbitMQ is running!
-    if not check_rabbit_mq:
-        LOGGER.error(f"RabbitMQ is NOT running!")
+    if not check_rabbit_mq():
+        LOGGER.error(f"RabbitMQ is NOT running, exiting!")
         sys.exit()
         #attempt restart?
         
     
-
+    
+    # Setup the Raspberry Pi GPIO 
+    GPIO.setmode(GPIO.BCM)
+    
+    hall_sensor1 = 26 #GPIO pin 26
+    GPIO.setup(hall_sensor1, GPIO.IN, pull_up_down=GPIO.PUD_UP)  
+    #GPIO.add_event_detect(hall_sensor1, GPIO.RISING, callback=lambda x: hall_sensor1_callback()) #no bounce time
+    GPIO.add_event_detect(hall_sensor1, GPIO.RISING, callback=hall_sensor1_callback) #no bounce time
+  
+    
+    #initialize track sections by turning relays off
+    if not all_relays_off():
+        LOGGER.error(f"Could not turn off all relays, exiting!")
+        sys.exit()
+    
+    
+    
 
     # Configure RabbitMQ event loop
     #connection = pika.BlockingConnection(pika.ConnectionParameters(
