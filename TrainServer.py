@@ -42,9 +42,10 @@ from typing import Any, AsyncGenerator
 from health_checks import check_rabbit_mq, check_motorcontroller,  check_relaycontroller, getCPUtemperature
 from utility_functions import cleanup, exit_gracefully, is_valid_json, returnRandom, join_all_threads
 from trainsite_database import TrainDatabaseClass
-
+from iot_class import IoT_Device
 from configparser import ConfigParser
 from wemo_functions import *
+from queue_functions import PikaRpcClient, relaycontroller_wrapper, motorcontroller_wrapper
 
 
 CONFIG_FILE = '/home/mrrad/TrainServer/TrainServer.config'
@@ -70,7 +71,7 @@ thread_list = list()
 
 stop_event = threading.Event() #used to stop threads
 
-relay_lock = threading.Lock() #only one thread working on the relay at a time!
+
 
 
 class MessagePayload(BaseModel):
@@ -98,8 +99,9 @@ def output(output_string='') -> None:
 outputFunction = output  #an alias for old code
 
 
-def send_status_message(msg_type: str = "info", message_value: str = "message")-> None: 
+def send_status_message(status_channel: pika.adapters.thread_safe_connection.Channel, msg_type: str = "info", message_value: str = "message")-> None: 
     ''' Send a message to the train_status_queue.'''
+    ''' <class 'pika.adapters.thread_safe_connection.Channel'> '''
     LOGGER.debug(f"Sending {msg_type}  : {message_value}")
     #msg_type = "info"
     #message_value = "health_check"
@@ -155,7 +157,7 @@ def check_command(body):
         return ERROR_CODE
 
     
-    output("check_command command = %s\n" % (command_json))
+    #output("check_command command = %s\n" % (command_json))
     LOGGER.debug(f"Check_command command = {command_json}") 
     
     if not is_valid_json(command_json):
@@ -247,7 +249,7 @@ def health_check() -> None:
     msg_type = "info"
     message_value = "health_check"
    
-    #send_status_message(msg_type, message_value)
+    #send_status_message(status_channel, msg_type, message_value)
     
     try:
 	    #print("Checking rabbit_mq.")
@@ -255,230 +257,51 @@ def health_check() -> None:
 	    if check_rabbit_mq():
 	        msg = "rabbitmq-server is running"
 	        LOGGER.debug(f"ValidRabbit: {msg}")
-	        send_status_message("rabbitmq_status", str(msg))
+	        send_status_message(status_channel, "rabbitmq_status", str(msg))
 	    else:
 	        msg = "rabbitmq-server is NOT running"
 	        LOGGER.error(f"ValidRabbit: {msg}")
-	        send_status_message("rabbitmq_status", str(msg))
+	        send_status_message(status_channel, "rabbitmq_status", str(msg))
 	    
 	    # check_motorcontroller    
 	    if check_motorcontroller():
 	        msg = "MotorController_app is running"
 	        LOGGER.debug(f"ValidMotorController: {msg}")
-	        send_status_message("motorcontroller_status", str(msg))
+	        send_status_message(status_channel, "motorcontroller_status", str(msg))
 	    else:
 	        msg = "MotorController_app is NOT running"
 	        LOGGER.error(f"ValidMotorController: {msg}")
-	        send_status_message("motorcontroller_status", str(msg))
+	        send_status_message(status_channel, "motorcontroller_status", str(msg))
 	    
 	    # check_relaycontroller
 	    if check_relaycontroller():
 	        msg = "RelayController_app is running"
 	        LOGGER.debug(f"ValidRElayController: {msg}")
-	        send_status_message("relaycontroller_status", str(msg))
+	        send_status_message(status_channel, "relaycontroller_status", str(msg))
 	    else:
 	        msg = "RelayController_app is NOT running"
 	        LOGGER.error(f"ValidRelayController: {msg}")
-	        send_status_message("relaycontroller_status", str(msg))    
+	        send_status_message(status_channel, "relaycontroller_status", str(msg))    
 	    
 	    
 	    cpu_temp = getCPUtemperature()
-	    send_status_message("temp", str(cpu_temp))
+	    send_status_message(status_channel, "temp", str(cpu_temp))
 	    
     except ValueError as e:
         LOGGER.error(f"Error in health_check. {e}")
         
 
 		
-def relaycontroller_wrapper(mycommand, value=None):
-    LOGGER.debug(f"RelayController command = {mycommand}  value= {value} ")
-    command_json = json.dumps({"command" : str(mycommand), "value" : str(value)  }, sort_keys=True)
-    
-    #curr_thread = threading.get_ident()
-    #print("Current thread: " + str(curr_thread))
-    LOGGER.debug("Current thread: " + str(threading.current_thread().name))
 
-    #Lock it up!
-    relay_lock.acquire()
-
-    #make connection to rabbitmq
-    try:
-        #relaycontroller_rpc = RelayControllerRpcClient()
-        relaycontroller_rpc = PikaRpcClient(pika.ConnectionParameters(host="localhost"))
-    except:
-        LOGGER.error("Cannot make RelayControllerRpcClient() connection!")
-        raise RuntimeError("Cannot make RelayControllerRpcClient() connection!")
-        
-    
-
-    try:
-        LOGGER.debug("Command_JSON: " + str(command_json))
-        #response = relaycontroller_rpc.call(command_json, 'relaycontroller_queue')
-        response = relaycontroller_rpc.call("relaycontroller_queue", command_json).decode()
-    except:
-        print("RelayController_rpc.call failed for (%s)\n" % (mycommand), file=sys.stderr)
-        LOGGER.error("RelayController_rpc.call failed for (%s)", (mycommand))
-        raise RuntimeError("RelayController_rpc.call failed ")
-        
-    
-    
-    LOGGER.debug(f"Response of {mycommand} = {response}")
-    
-    if mycommand == "status":
-        LOGGER.debug("STATUS")
-        #msg = '{"type": "relay_status", "value": " + str(response) + "}'
-        #response = str(response).replace('\\"', '"') 
-        #print(f"RESPONSE: {response}")
-        response_dict= json.loads(response)
-        msg = {
-            "type": "relay_status",
-            "value": response_dict,
-            }
-        msg_string = json.dumps(msg)
-        print(f"MSG_STRING: {msg_string}")
-        outputFunction(msg_string)
-    elif mycommand == "all_relays_off":
-        print("All RELAYS OFF")
-        
-        msg = {
-            "type": "all_relays_off",
-            "value": str(response),
-            }
-        msg_string = json.dumps(msg)
-        outputFunction(msg_string) 
-    else:
-        LOGGER.debug("OTHER")
-        response_dict= json.loads(response)
-        msg = {
-            "type": "other",
-            "value": response_dict,
-            }
-        msg_string = json.dumps(msg)
-        outputFunction(msg_string)
-        
-    #close connection to rabbitmq
-    relaycontroller_rpc.close()
-    
-    #Unlock it!
-    relay_lock.release()
-    
-    #logging.debug("After closing relaycontroller_rpc.")
-    #print("After closing for " + str(msg))
-                      
-    return msg_string
 
 
  
-def motorcontroller_wrapper(mycommand):
-    #print("MotorController Command = %s\n" % (mycommand))
-    LOGGER.debug("MotorController command = %s", (mycommand))
-    command_json = json.dumps({"command" : str(mycommand)}, sort_keys=True)
 
-    #make connection to rabbitmq
-    try:
-        #relaycontroller_rpc = RelayControllerRpcClient()
-        motorcontroller_rpc = PikaRpcClient(pika.ConnectionParameters(host="localhost"))
-    except:
-        LOGGER.error("Cannot make MotorControllerRpcClient() connection!")
-        raise RuntimeError("Cannot make MotorControllerRpcClient() connection!")
-        
-   
-    try:
-        LOGGER.debug("Command_JSON: " + str(command_json))
-        #response = motorcontroller_rpc.call(command_json, 'relaycontroller_queue')
-        response = motorcontroller_rpc.call("motorcontroller_queue", command_json).decode()
-    except:
-        print("MotorController_rpc.call failed for (%s)\n" % (mycommand), file=sys.stderr)
-        LOGGER.error("MotorController_rpc.call failed for (%s)", (mycommand))
-        raise RuntimeError("MotorController_rpc.call failed ")
-
-    
-    
-    
-    #print("Response of %s = %s" % (mycommand, response), file=sys.stderr)
-    LOGGER.debug("Response of %s = %s", mycommand, response)
-    msg = "{'type': 'motorcontroller_wrapper', 'value': " + str(response) + "}"
-    
-    if mycommand == "info":
-        LOGGER.debug("MotorController INFO")
-        result_type = "motorcontroller_info"
-    else:
-        result_type = "motorcontroller_wrapper"
-        
-    response_dict= json.loads(response)
-    msg = {
-        "type": result_type,
-        "value": response_dict,
-        }
-    msg_string = json.dumps(msg)
-    outputFunction(msg_string)
-    
-    #outputFunction(str(msg))  #returning the string instead of outputting
-
-    #close connection to rabbitmq
-    motorcontroller_rpc.close()
-                      
-    return msg_string
     
  
     
 		
-class PikaRpcClient:
-    def __init__(self, parameters: pika.ConnectionParameters | None = None):
-        self.connection = pika.Connection(parameters or pika.ConnectionParameters())
-        self.channel = self.connection.channel()
 
-        # Declare an exclusive, server-named callback queue
-        result = self.channel.queue_declare(queue="", exclusive=True)
-        self.callback_queue = result.method.queue
-
-        self._lock = threading.Lock()
-        self._pending: dict[str, dict] = {}
-
-        self.channel.basic_consume(
-            queue=self.callback_queue,
-            on_message_callback=self._on_response,
-            auto_ack=True,
-        )
-
-    def _on_response(self, ch, method, props, body):
-        corr_id = props.correlation_id
-        with self._lock:
-            entry = self._pending.get(corr_id)
-
-        if entry is not None:
-            entry["response"] = body
-            entry["event"].set()
-
-    def call(self, routing_key: str, payload: bytes, timeout: float = 10.0) -> bytes:
-        corr_id = str(uuid.uuid4())
-        event = threading.Event()
-
-        with self._lock:
-            self._pending[corr_id] = {"event": event, "response": None}
-
-        try:
-            self.channel.basic_publish(
-                exchange="",
-                routing_key=routing_key,
-                properties=pika.BasicProperties(
-                    reply_to=self.callback_queue,
-                    correlation_id=corr_id,
-                ),
-                body=payload,
-            )
-
-            if not event.wait(timeout=timeout):
-                raise TimeoutError(f"RPC call to '{routing_key}' timed out after {timeout}s")
-
-            return self._pending[corr_id]["response"]
-        finally:
-            with self._lock:
-                self._pending.pop(corr_id, None)
-
-    def close(self):
-        self.connection.close()
-        
         
 
    
@@ -486,12 +309,12 @@ class PikaRpcClient:
         
 
         
-def health_check_thread(event):
+def health_check_thread(event) -> None:
     while not event.is_set():
         health_check()
         time.sleep(10)
     LOGGER.info("health_check_thread is stopping gracefully.")
-    return 0
+    
     
  
 ''' 
@@ -607,15 +430,15 @@ def main_loop() -> None:
     
     #msg_type = "info"
     #message_value = "testing"
-    #send_status_message(msg_type, message_value)
+    #send_status_message(status_channel, msg_type, message_value)
     
    
     
     relay_status = relaycontroller_wrapper("status")
-    send_status_message("relay_status", str(relay_status))
+    send_status_message(status_channel, "relay_status", str(relay_status))
     
     motorcontroller_info = motorcontroller_wrapper("info")  #gets output from the wrapper
-    send_status_message("motorcontroller_info", str(motorcontroller_info))
+    send_status_message(status_channel, "motorcontroller_info", str(motorcontroller_info))
     
     time.sleep(2)
     
@@ -647,8 +470,8 @@ if __name__ == "__main__":
     TrainDatabase.update_record("log_filename", log_filename)
     state_filename = parser.get('train_server', 'state_filename')
     TrainDatabase.update_record("state_filename", state_filename)
-    rabbitmq_pid_file = parser.get('train_server', 'rabbitmq_pid_file')
-    TrainDatabase.update_record("rabbitmq_pid_file", rabbitmq_pid_file)
+    #rabbitmq_pid_file = parser.get('train_server', 'rabbitmq_pid_file')
+    #TrainDatabase.update_record("rabbitmq_pid_file", rabbitmq_pid_file)
     log_level = parser.get('train_server', 'log_level')
     TrainDatabase.update_record("log_level", log_level)
     
@@ -714,7 +537,22 @@ if __name__ == "__main__":
         sys.exit()
     
     
+    iot_switch = IoT_Device(wemo_ip, wemo_mac)
     
+    if not iot_switch.check_iot():
+        LOGGER.error(f"Could not reach the IoT switch, exiting!")
+        sys.exit()
+        
+    result = iot_switch.change_state('OFF')
+    LOGGER.info(f"IoT switch state = {result}")
+    
+    '''
+    current_state = iot_switch.get_state()
+    LOGGER.debug(f"Current IOT state = {current_state}")
+    result = iot_switch.change_state('ON')
+    current_state = iot_switch.get_state()
+    LOGGER.debug(f"Current IOT state = {current_state}")
+    '''
 
     # Configure RabbitMQ event loop
     #connection = pika.BlockingConnection(pika.ConnectionParameters(
